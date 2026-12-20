@@ -121,7 +121,7 @@ input[type=range]{width:100%;accent-color:var(--arc)}
   <label for="model">Model</label>
   <select id="model"></select>
   <div class="row" style="margin-top:8px"><button class="ib" id="find" type="button">Find models</button><button class="ib" id="testapi" type="button">Test online</button></div>
-  <p class="hint" id="mhint">Paste your own key, find available models, then test online. Testing sends a small Gemini request and may use quota.</p>
+  <p class="hint" id="mhint">Paste your own key, find available models, then test online. This verifies ordinary Gemini chat and may use quota.</p>
   <label for="title">Address me as</label>
   <input type="text" id="title" placeholder="sir">
   <label for="mem">What should I remember about you?</label>
@@ -175,7 +175,7 @@ function loadP(){const p=PERS[P];cfg.title=store.get('title',p.title);cfg.voice=
 loadP();
 let history=store.get('history',[]);
  let connection='unverified',verifiedSetup=null;
- function syncConnection(){const el=$('#connection');let label,state;if(navigator.onLine===false){label='NO INTERNET';state='error'}else if(!cfg.key){label='GEMINI · ADD API KEY';state='error'}else if(connection==='online'){label='GEMINI ONLINE · '+(cfg.search?'WEB SEARCH ON':'WEB SEARCH OFF');state='online'}else if(connection==='error'){label='GEMINI · CONNECTION ERROR';state='error'}else{label='GEMINI · NOT YET VERIFIED';state='pending'}el.textContent=label;el.dataset.state=state}
+ function syncConnection(){const el=$('#connection');let label,state;if(navigator.onLine===false){label='NO INTERNET';state='error'}else if(!cfg.key){label='GEMINI · ADD API KEY';state='error'}else if(connection==='online'){label='GEMINI ONLINE · '+(cfg.search?'WEB SEARCH ENABLED':'WEB SEARCH OFF');state='online'}else if(connection==='error'){label='GEMINI · CONNECTION ERROR';state='error'}else{label='GEMINI · NOT YET VERIFIED';state='pending'}el.textContent=label;el.dataset.state=state}
 let pending=[];
 let busy=false,speakId=0,rec=null,listening=false,speaking=false;
 const log=$('#log'),input=$('#in'),orb=$('#orb');
@@ -272,7 +272,7 @@ async function callGemini(withSearch,model){
   if(m.parts&&i>=H.length-4)parts.push(...m.parts);else if(m.names&&m.names.length)parts.push({text:'[Earlier attachment: '+m.names.join(', ')+']'});
   parts.push({text:m.text||'(see attached)'});return {role:m.role,parts}});
  const body={systemInstruction:{parts:[{text:systemPrompt()}]},contents,generationConfig:{temperature:.8}};
- if(withSearch){body.tools=[{googleSearch:{}}];body.systemInstruction.parts[0].text+=' For current information, use Google Search and do not invent source URLs. If a current fact cannot be verified, say so.'}
+ if(withSearch){body.tools=[{googleSearch:{}}];body.systemInstruction.parts[0].text+=' For current information, use Google Search and do not invent source URLs. If a current fact cannot be verified, say so.'}else{body.systemInstruction.parts[0].text+=' Live web search is unavailable for this request. Do not claim to have looked up current facts; clearly state when live verification is needed.'}
  const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),60000);
  let r;
  try{r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(model||cfg.model)+':generateContent',{
@@ -288,11 +288,22 @@ async function callGemini(withSearch,model){
  const sources=(g.groundingChunks||[]).map(x=>x.web).filter(x=>x&&typeof x.uri==='string'&&/^https:\/\//i.test(x.uri)).slice(0,12).map(x=>({title:String(x.title||'Source'),url:x.uri}));
  return {text:t,sources,grounded:!!(sources.length||(g.webSearchQueries||[]).length),searchEnabled:withSearch};
 }
-async function tryModel(m){return await callGemini(cfg.search,m)}
+async function tryModel(m){
+ if(!cfg.search)return callGemini(false,m);
+ try{return await callGemini(true,m)}
+ catch(e){
+  const msg=String(e.message||'');
+  if(/api key (?:not valid|invalid|expired|blocked)|invalid api key|unauthenticated|invalid credential/i.test(msg)||e.status===401)throw e;
+  const searchProblem=[400,403].includes(e.status)&&/search|grounding|tool|not supported/i.test(msg);
+  if(!searchProblem&&![429,503,504].includes(e.status))throw e;
+  const result=await callGemini(false,m);
+  return {...result,searchFallback:true};
+ }
+}
 async function ask(onTry){
  const saved=store.get('models',['gemini-flash-latest','gemini-flash-lite-latest','gemini-2.5-flash','gemini-2.5-flash-lite']);
  const rank=n=>/flash-lite/.test(n)?0:/flash/.test(n)?1:2;
- const rest=[...new Set(saved)].filter(n=>n!==cfg.model).sort((a,b)=>rank(a)-rank(b)).slice(0,5);
+ const rest=[...new Set(saved)].filter(n=>n!==cfg.model&&/flash/i.test(n)).sort((a,b)=>rank(a)-rank(b)).slice(0,3);
  let last;
  for(const m of [cfg.model,...rest]){
   try{
@@ -305,7 +316,7 @@ async function ask(onTry){
  throw last;
 }
 function friendly(e){
- if(e.status===429)return 'Every model I tried is out of free quota on your key. Wait a minute and try again. If it keeps happening, your daily free limit is used up and resets tomorrow, or you can enable billing in Google AI Studio.';
+ if(e.status===429)return 'Gemini rejected the requests with HTTP 429 (rate limit or quota). Both web-enabled and ordinary chat may be affected. Check your project’s Usage and Rate limits in Google AI Studio (https://aistudio.google.com/), then retry when quota is available. A new key in the same project does not reset its quota.';
  if(e.status===504)return 'Gemini took too long to answer on every model I tried. Try again, turn off web search in Setup, or pick a Flash-Lite model.';
  if(e.status===400&&/API key/i.test(e.message))return 'Gemini rejected the API key. Check it in Setup.';
  if(e.status===401||e.status===403)return 'Access denied by Gemini. Use a valid Gemini key from Google AI Studio, check restrictions, and wait a minute if the key is new.';
@@ -331,7 +342,7 @@ async function send(text){
   const result=await ask(m=>{node.textContent='Working on it with '+m+'…'});
   const reply=processBlocks(result.text)||'Done.';
   connection='online';syncConnection();
-  const meta={sources:result.sources,grounded:result.grounded,searchEnabled:result.searchEnabled};
+  const meta={sources:result.sources,grounded:result.grounded,searchEnabled:result.searchEnabled,searchFallback:result.searchFallback};
   history.push({role:'model',text:reply,meta});persist();
   node.replaceChildren(md(reply));renderSources(node,meta);log.scrollTop=log.scrollHeight;
   await speak(reply);
@@ -350,7 +361,7 @@ function fillVoices(){
  vs.forEach(v=>{const x=document.createElement('option');x.value=v.name;x.textContent=v.name+' ('+v.lang+')';sel.append(x)});
  sel.value=cfg.voice;
 }
-function renderSources(node,meta){if(!meta)return;const box=document.createElement('div');box.className='source-note';box.textContent=meta.grounded?'Google Search used':meta.searchEnabled?'Web search enabled · No verified search sources returned':'Gemini online · Web search off';for(const x of meta.sources||[]){try{const u=new URL(x.url);if(u.protocol!=='https:')continue;const a=document.createElement('a');a.href=u.href;a.target='_blank';a.rel='noopener noreferrer';a.textContent=x.title;box.append(document.createTextNode('\n'),a)}catch{}}node.append(box)}
+function renderSources(node,meta){if(!meta)return;const box=document.createElement('div');box.className='source-note';box.textContent=meta.grounded?'Google Search used':meta.searchFallback?'Gemini online · Web search unavailable for this reply':meta.searchEnabled?'Web search enabled · No verified search sources returned':'Gemini online · Web search off';for(const x of meta.sources||[]){try{const u=new URL(x.url);if(u.protocol!=='https:')continue;const a=document.createElement('a');a.href=u.href;a.target='_blank';a.rel='noopener noreferrer';a.textContent=x.title;box.append(document.createTextNode('\n'),a)}catch{}}node.append(box)}
 function setModels(list){
  const sel=$('#model');const names=[...new Set([cfg.model,...list])];
  sel.innerHTML='';names.forEach(n=>{const o=document.createElement('option');o.value=n;o.textContent=n;sel.append(o)});sel.value=cfg.model;
@@ -378,11 +389,11 @@ async function testOnline(){
  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),45000);
  try{
   const body={contents:[{role:'user',parts:[{text:'Reply with the word OK.'}]}]};
-  if($('#search').checked)body.tools=[{googleSearch:{}}];
+  // Verify ordinary Gemini connectivity separately from optional search quota.
   const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(model)+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify(body),signal:ctl.signal});
   const j=await r.json();if(!r.ok)throw new Error('HTTP '+r.status+' — '+(j.error?.message||'Request failed'));
   if(!j.candidates?.[0]?.content?.parts?.some(p=>p.text&&!p.thought))throw new Error('No text returned');
-  verifiedSetup={key,model,search:$('#search').checked};h.textContent='Connected! Gemini returned a response. Press Save to use this key.';if(key===cfg.key&&model===cfg.model&&verifiedSetup.search===cfg.search){connection='online';syncConnection()}
+  verifiedSetup={key,model,search:$('#search').checked};h.textContent='Connected! Ordinary Gemini chat works. Web search is tested during chat and may have separate limits. Press Save.';if(key===cfg.key&&model===cfg.model&&verifiedSetup.search===cfg.search){connection='online';syncConnection()}
  }catch(e){h.textContent='Online test failed: '+(e.name==='AbortError'?'Request timed out':e.message);if(key===cfg.key){connection='error';syncConnection()}}
  finally{clearTimeout(timer);btn.disabled=false}
 }
